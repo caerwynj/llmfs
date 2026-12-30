@@ -1,609 +1,843 @@
 #include <lib9.h>
 #include <styxserver.h>
-#include "llama.h"
+#include "llama_engine.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 
 /*
- * An in-memory file server integrating llama.cpp
+ * llmfs: Styx (9P2000) file server for local LLM inference via llama.cpp.
+ * Interface matches limbo-llmfs (used by Inferno agent(1), claw(1), voice(1)):
+ *
+ *   /clone
+ *   /info
+ *   /<N>/ctl
+ *   /<N>/data
+ *   /<N>/status
+ *   /<N>/system
+ *   /<N>/tools
+ *   /<N>/tool_choice
+ *   /<N>/messages/clone
+ *   /<N>/messages/<M>/role
+ *   /<N>/messages/<M>/content
+ *   /<N>/messages/<M>/name
+ *   /<N>/messages/<M>/tool_call_id
+ *   /<N>/messages/<M>/tool_calls
+ *   /<N>/messages/<M>/finish_reason
  */
 
-char *fsremove(Qid);
-
 enum {
-	StateIdle,
+	StateIdle = 0,
 	StatePrompting,
 	StateGenerating,
-	StateEOF
+	StateDone
+};
+
+static const char *statenames[] = {
+	"Idle", "Prompting", "Generating", "Done"
+};
+
+enum {
+	ModeData = 0,
+	ModeChat
+};
+
+/* File types encoded in low 5 bits of Qid.path (Qroot=0 is defined in styxserver.h) */
+enum {
+	Qclone = 1,
+	Qinfo = 2,
+	Qdir = 3,
+	Qctl,
+	Qdata,
+	Qstatus,
+	Qsystem,
+	Qtools,
+	Qtoolchoice,
+	Qmessages,
+	Qmsgclone,
+	Qmsg,
+	Qmrole,
+	Qmcontent,
+	Qmname,
+	Qmtoolcallid,
+	Qmtoolcalls,
+	Qmfinish
+};
+
+#define TYPEBITS  5
+#define TYPEMASK  0x1FULL
+#define CONNSHIFT 5
+#define CONNMASK  0xFFFFULL
+#define TURNSHIFT 21
+#define TURNMASK  0xFFFFULL
+#define GENSHIFT  37
+
+static inline int qtype(u64int p)   { return (int)(p & TYPEMASK); }
+static inline int qconnid(u64int p) { return (int)((p >> CONNSHIFT) & CONNMASK); }
+static inline int qturnix(u64int p) { return (int)((p >> TURNSHIFT) & TURNMASK); }
+
+static inline u64int mkpath(int connid, int turnix, int qt, u64int gen)
+{
+	return (gen << GENSHIFT)
+		| (((u64int)turnix & TURNMASK) << TURNSHIFT)
+		| (((u64int)connid & CONNMASK) << CONNSHIFT)
+		| ((u64int)qt & TYPEMASK);
+}
+
+typedef struct Msg Msg;
+struct Msg {
+	char *role;
+	char *content;
+	char *mname;
+	char *tool_call_id;
+	char *tool_calls;
+	char *finish_reason;
+	u64int dir_qid;
 };
 
 typedef struct LlmConn LlmConn;
 struct LlmConn {
 	int id;
-	int opens;
 	int state;
-	int block_mode;
+	int mode;
 
+	char *model;
 	char *system_prompt;
-	char *user_prompt;
-	
-	char *prompt_buf;
-	int prompt_len;
-	int prompt_size;
+	char *tools_md;
+	char *tool_choice;
+	int transform;
+	int enable_thinking;
 
-	char *output_buf;
-	int output_len;
-	int read_pos;
-
-	struct llama_context *ctx;
-	struct llama_sampler *smpl;
-	
-	llama_token *prompt_tokens;
-	int num_prompt_tokens;
-	int pos;
+	char *data_prompt;
+	char *output;
+	char *outerr;
 
 	float temp;
 	float top_p;
 	int max_tokens;
-	int generated_tokens;
-	uint32_t seed;
-	
-	LlmConn *next_conn;
+	int seed;
+
+	u64int dir_qid;
+	u64int messages_qid;
+
+	Msg **messages;
+	int n_messages;	/* capacity of messages array (gaps allowed) */
+
+	LlmConn *next;
 };
 
-Styxserver *server;
-LlmConn *conns;
-int next_conn_id = 1;
+static Styxserver *server;
+static LlmEngine *engine;
+static LlmConn *conns;
+static int next_conn_id = 1;
+static u64int next_gen = 1;
 
-struct llama_model *global_model;
-char *checkpoint_path = NULL;
-char *global_template = NULL;
-float global_temp = 1.0f;
-float global_topp = 0.9f;
-int global_ctx_size = 2048;
+static float global_temp = 0.7f;
+static float global_top_p = 0.95f;
+static int global_ctx_size = 16384;
+static int global_threads = 4;
+static int global_thinking = 1;
+static char *global_template = NULL;
+static char *global_model_name = NULL;
 
-void
-rebuild_sampler(LlmConn *c)
+static char *
+xstrdup(const char *s)
 {
-	if(c->smpl) llama_sampler_free(c->smpl);
-	struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-	c->smpl = llama_sampler_chain_init(sparams);
-	llama_sampler_chain_add(c->smpl, llama_sampler_init_top_p(c->top_p, 1));
-	llama_sampler_chain_add(c->smpl, llama_sampler_init_temp(c->temp));
-	if(c->seed != 0xffffffff) {
-		llama_sampler_chain_add(c->smpl, llama_sampler_init_dist(c->seed));
+	if(!s) s = "";
+	size_t n = strlen(s);
+	char *p = malloc(n + 1);
+	if(p) memcpy(p, s, n + 1);
+	return p;
+}
+
+static void
+str_set_write(char **dst, vlong off, const char *buf, ulong n, int strip_nl)
+{
+	if(off == 0 || *dst == NULL) {
+		free(*dst);
+		*dst = malloc(n + 1);
+		if(*dst) {
+			memcpy(*dst, buf, n);
+			(*dst)[n] = '\0';
+		}
 	} else {
-		llama_sampler_chain_add(c->smpl, llama_sampler_init_dist(0)); // or time(nil)
+		size_t cur = strlen(*dst);
+		size_t end = (size_t)off + n;
+		if(end > cur) {
+			*dst = realloc(*dst, end + 1);
+			if((size_t)off > cur)
+				memset(*dst + cur, 0, (size_t)off - cur);
+			(*dst)[end] = '\0';
+		}
+		memcpy(*dst + off, buf, n);
+	}
+	if(strip_nl && *dst) {
+		size_t len = strlen(*dst);
+		while(len > 0 && ((*dst)[len - 1] == '\n' || (*dst)[len - 1] == '\r'))
+			(*dst)[--len] = '\0';
 	}
 }
 
-LlmConn*
+static void
+read_str_slice(const char *s, char *buf, ulong *n, vlong off)
+{
+	if(!s) s = "";
+	vlong m = (vlong)strlen(s);
+	if(off >= m) {
+		*n = 0;
+		return;
+	}
+	if(off + (vlong)*n > m)
+		*n = (ulong)(m - off);
+	memmove(buf, s + off, *n);
+}
+
+static void
+freemsg(Msg *m)
+{
+	if(!m) return;
+	free(m->role);
+	free(m->content);
+	free(m->mname);
+	free(m->tool_call_id);
+	free(m->tool_calls);
+	free(m->finish_reason);
+	free(m);
+}
+
+static LlmConn *
 getconn(int id)
 {
-	LlmConn *c;
-	for(c = conns; c != nil; c = c->next_conn)
+	for(LlmConn *c = conns; c != nil; c = c->next)
 		if(c->id == id)
 			return c;
 	return nil;
 }
 
-void
+static void
+clear_all_messages(LlmConn *c)
+{
+	for(int i = 0; i < c->n_messages; i++) {
+		if(c->messages[i]) {
+			if(c->messages[i]->dir_qid)
+				styxrmfile(server, c->messages[i]->dir_qid);
+			freemsg(c->messages[i]);
+			c->messages[i] = NULL;
+		}
+	}
+	free(c->messages);
+	c->messages = NULL;
+	c->n_messages = 0;
+}
+
+static void
 freeconn(LlmConn *c)
 {
 	LlmConn **l;
-	for(l = &conns; *l != nil; l = &(*l)->next_conn){
-		if(*l == c){
-			*l = c->next_conn;
+	for(l = &conns; *l != nil; l = &(*l)->next) {
+		if(*l == c) {
+			*l = c->next;
 			break;
 		}
 	}
-	if(c->ctx) llama_free(c->ctx);
-	if(c->smpl) llama_sampler_free(c->smpl);
-	free(c->prompt_buf);
-	free(c->output_buf);
-	free(c->prompt_tokens);
+	clear_all_messages(c);
+	free(c->model);
 	free(c->system_prompt);
-	free(c->user_prompt);
+	free(c->tools_md);
+	free(c->tool_choice);
+	free(c->data_prompt);
+	free(c->output);
+	free(c->outerr);
 	free(c);
 }
 
-LlmConn*
+static LlmConn *
 newconn(void)
 {
-	LlmConn *c;
-	
-	c = calloc(1, sizeof(LlmConn));
+	LlmConn *c = calloc(1, sizeof(LlmConn));
 	c->id = next_conn_id++;
 	c->state = StateIdle;
+	c->mode = ModeData;
+	c->model = xstrdup(llm_engine_model_name(engine));
+	c->system_prompt = xstrdup("");
+	c->tools_md = xstrdup("");
+	c->tool_choice = xstrdup("");
+	c->transform = 1;
+	c->enable_thinking = global_thinking;
+	c->data_prompt = xstrdup("");
+	c->output = xstrdup("");
+	c->outerr = NULL;
 	c->temp = global_temp;
-	c->top_p = global_topp;
+	c->top_p = global_top_p;
 	c->max_tokens = -1;
-	c->seed = 0xffffffff;
-	c->block_mode = 0;
-	c->next_conn = conns;
+	c->seed = -1;
+	c->next = conns;
 	conns = c;
-	
-	struct llama_context_params ctx_params = llama_context_default_params();
-	ctx_params.n_ctx = global_ctx_size;
-	c->ctx = llama_init_from_model(global_model, ctx_params);
-	rebuild_sampler(c);
-	
+
+	char buf[32];
+	snprint(buf, sizeof(buf), "%d", c->id);
+	u64int g = next_gen++;
+
+	c->dir_qid = mkpath(c->id, 0, Qdir, g);
+	c->messages_qid = mkpath(c->id, 0, Qmessages, g);
+
+	styxadddir(server, Qroot, c->dir_qid, buf, 0777|DMDIR, "inferno");
+	styxaddfile(server, c->dir_qid, mkpath(c->id, 0, Qctl, g), "ctl", 0666, "inferno");
+	styxaddfile(server, c->dir_qid, mkpath(c->id, 0, Qdata, g), "data", 0666, "inferno");
+	styxaddfile(server, c->dir_qid, mkpath(c->id, 0, Qstatus, g), "status", 0444, "inferno");
+	styxaddfile(server, c->dir_qid, mkpath(c->id, 0, Qsystem, g), "system", 0666, "inferno");
+	styxaddfile(server, c->dir_qid, mkpath(c->id, 0, Qtools, g), "tools", 0666, "inferno");
+	styxaddfile(server, c->dir_qid, mkpath(c->id, 0, Qtoolchoice, g), "tool_choice", 0666, "inferno");
+	styxadddir(server, c->dir_qid, c->messages_qid, "messages", 0777|DMDIR, "inferno");
+	styxaddfile(server, c->messages_qid, mkpath(c->id, 0, Qmsgclone, g), "clone", 0666, "inferno");
+
 	return c;
 }
 
-#define Qroot 0
-#define Qclone 1
-#define Qinfo 2
-
-int
-getconnid(u64int path)
+static int
+newturn(LlmConn *c)
 {
-	return path / 100;
+	int i;
+	for(i = 0; i < c->n_messages; i++) {
+		if(c->messages[i] == NULL)
+			break;
+	}
+	if(i >= c->n_messages) {
+		int ncap = (c->n_messages == 0) ? 8 : c->n_messages * 2;
+		c->messages = realloc(c->messages, ncap * sizeof(Msg *));
+		for(int j = c->n_messages; j < ncap; j++)
+			c->messages[j] = NULL;
+		c->n_messages = ncap;
+	}
+	Msg *m = calloc(1, sizeof(Msg));
+	m->role = xstrdup("");
+	m->content = xstrdup("");
+	m->mname = xstrdup("");
+	m->tool_call_id = xstrdup("");
+	m->tool_calls = xstrdup("");
+	m->finish_reason = xstrdup("");
+
+	char name[32];
+	snprint(name, sizeof(name), "%d", i);
+	u64int g = next_gen++;
+	m->dir_qid = mkpath(c->id, i, Qmsg, g);
+
+	styxadddir(server, c->messages_qid, m->dir_qid, name, 0777|DMDIR, "inferno");
+	styxaddfile(server, m->dir_qid, mkpath(c->id, i, Qmrole, g), "role", 0666, "inferno");
+	styxaddfile(server, m->dir_qid, mkpath(c->id, i, Qmcontent, g), "content", 0666, "inferno");
+	styxaddfile(server, m->dir_qid, mkpath(c->id, i, Qmname, g), "name", 0666, "inferno");
+	styxaddfile(server, m->dir_qid, mkpath(c->id, i, Qmtoolcallid, g), "tool_call_id", 0666, "inferno");
+	styxaddfile(server, m->dir_qid, mkpath(c->id, i, Qmtoolcalls, g), "tool_calls", 0444, "inferno");
+	styxaddfile(server, m->dir_qid, mkpath(c->id, i, Qmfinish, g), "finish_reason", 0444, "inferno");
+
+	c->messages[i] = m;
+	return i;
 }
 
-char*
+static void
+trim_oldest(LlmConn *c, int n)
+{
+	for(int i = 0; i < c->n_messages && n > 0; i++) {
+		if(c->messages[i] != NULL) {
+			if(c->messages[i]->dir_qid)
+				styxrmfile(server, c->messages[i]->dir_qid);
+			freemsg(c->messages[i]);
+			c->messages[i] = NULL;
+			n--;
+		}
+	}
+}
+
+static void
+trim_keep(LlmConn *c, int k)
+{
+	int live = 0;
+	for(int i = 0; i < c->n_messages; i++)
+		if(c->messages[i] != NULL)
+			live++;
+	if(live <= k)
+		return;
+	trim_oldest(c, live - k);
+}
+
+static void
+run_chat_send(LlmConn *c)
+{
+	c->state = StateGenerating;
+	c->mode = ModeChat;
+
+	LlmMessage *lmsgs = NULL;
+	int n_lmsgs = 0;
+	if(c->n_messages > 0) {
+		lmsgs = calloc(c->n_messages, sizeof(LlmMessage));
+		for(int i = 0; i < c->n_messages; i++) {
+			Msg *m = c->messages[i];
+			if(!m) continue;
+			lmsgs[n_lmsgs].role = m->role;
+			lmsgs[n_lmsgs].content = m->content;
+			lmsgs[n_lmsgs].name = m->mname;
+			lmsgs[n_lmsgs].tool_call_id = m->tool_call_id;
+			lmsgs[n_lmsgs].tool_calls_json = m->tool_calls;
+			n_lmsgs++;
+		}
+	}
+
+	LlmGenParams gp;
+	memset(&gp, 0, sizeof(gp));
+	gp.temp = c->temp;
+	gp.top_p = c->top_p;
+	gp.max_tokens = c->max_tokens;
+	gp.seed = c->seed;
+	gp.enable_thinking = c->enable_thinking;
+	gp.transform = c->transform;
+	gp.tool_choice = c->tool_choice;
+
+	LlmGenResult res;
+	llm_engine_generate_chat(engine, c->system_prompt, c->tools_md, lmsgs, n_lmsgs, &gp, &res);
+	free(lmsgs);
+
+	int ti = newturn(c);
+	Msg *am = c->messages[ti];
+	free(am->role);
+	am->role = xstrdup("assistant");
+
+	free(c->outerr);
+	if(res.error != NULL) {
+		free(am->content);
+		free(am->tool_calls);
+		free(am->finish_reason);
+		am->content = xstrdup("");
+		am->tool_calls = xstrdup("");
+		am->finish_reason = xstrdup("error");
+		c->outerr = xstrdup(res.error);
+		fprintf(stderr, "llmfs[%d]: chat error: %s\n", c->id, res.error);
+	} else {
+		free(am->content);
+		free(am->tool_calls);
+		free(am->finish_reason);
+		am->content = xstrdup(res.content);
+		am->tool_calls = xstrdup(res.tool_calls_json);
+		am->finish_reason = xstrdup(res.finish_reason);
+		c->outerr = NULL;
+		fprintf(stderr, "llmfs[%d]: turn %d done (prompt=%d gen=%d finish=%s)\n",
+			c->id, ti, res.prompt_tokens, res.completion_tokens, am->finish_reason);
+	}
+	llm_gen_result_free(&res);
+	c->state = StateDone;
+}
+
+static void
+run_data_generate(LlmConn *c)
+{
+	c->state = StateGenerating;
+	c->mode = ModeData;
+
+	LlmGenParams gp;
+	memset(&gp, 0, sizeof(gp));
+	gp.temp = c->temp;
+	gp.top_p = c->top_p;
+	gp.max_tokens = c->max_tokens;
+	gp.seed = c->seed;
+	gp.enable_thinking = c->enable_thinking;
+	gp.transform = c->transform;
+	gp.tool_choice = "";
+
+	LlmGenResult res;
+	llm_engine_generate_raw(engine, c->data_prompt, &gp, &res);
+
+	free(c->output);
+	free(c->outerr);
+	if(res.error != NULL) {
+		c->output = xstrdup("");
+		c->outerr = xstrdup(res.error);
+		fprintf(stderr, "llmfs[%d]: data error: %s\n", c->id, res.error);
+	} else {
+		c->output = xstrdup(res.content);
+		c->outerr = NULL;
+		fprintf(stderr, "llmfs[%d]: data done (prompt=%d gen=%d)\n",
+			c->id, res.prompt_tokens, res.completion_tokens);
+	}
+	llm_gen_result_free(&res);
+	c->state = StateDone;
+}
+
+static char *
+parsectl(LlmConn *c, const char *raw)
+{
+	char *copy = xstrdup(raw);
+	char *saveptr = NULL;
+	char *line = strtok_r(copy, "\r\n", &saveptr);
+	int did_cmd = 0;
+
+	while(line != NULL) {
+		char *p = line;
+		while(*p == ' ' || *p == '\t') p++;
+		if(*p == '\0') {
+			line = strtok_r(NULL, "\r\n", &saveptr);
+			continue;
+		}
+		did_cmd = 1;
+
+		char *toks[8];
+		int nt = 0;
+		char *sp2 = NULL;
+		char *tk = strtok_r(p, " \t", &sp2);
+		while(tk != NULL && nt < 8) {
+			toks[nt++] = tk;
+			tk = strtok_r(NULL, " \t", &sp2);
+		}
+		if(nt == 0) {
+			line = strtok_r(NULL, "\r\n", &saveptr);
+			continue;
+		}
+
+		if(strcmp(toks[0], "temp") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			c->temp = (float)atof(toks[1]);
+		} else if(strcmp(toks[0], "top") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			c->top_p = (float)atof(toks[1]);
+		} else if(strcmp(toks[0], "max_tokens") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			c->max_tokens = atoi(toks[1]);
+		} else if(strcmp(toks[0], "seed") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			c->seed = atoi(toks[1]);
+		} else if(strcmp(toks[0], "mode") == 0) {
+			/* accepted for compatibility */
+		} else if(strcmp(toks[0], "model") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			free(c->model);
+			c->model = xstrdup(toks[1]);
+		} else if(strcmp(toks[0], "tool_choice") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			free(c->tool_choice);
+			c->tool_choice = xstrdup(toks[1]);
+		} else if(strcmp(toks[0], "transform") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			if(strcmp(toks[1], "on") == 0) c->transform = 1;
+			else if(strcmp(toks[1], "off") == 0) c->transform = 0;
+			else { free(copy); return Ebadarg; }
+		} else if(strcmp(toks[0], "thinking") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			if(strcmp(toks[1], "on") == 0) c->enable_thinking = 1;
+			else if(strcmp(toks[1], "off") == 0) c->enable_thinking = 0;
+			else { free(copy); return Ebadarg; }
+		} else if(strcmp(toks[0], "send") == 0) {
+			if(c->state == StateGenerating) {
+				free(copy);
+				return "busy";
+			}
+			int nm = 0;
+			for(int j = 0; j < c->n_messages; j++)
+				if(c->messages[j] != NULL) nm++;
+			if(nm == 0 && (!c->system_prompt || c->system_prompt[0] == '\0')) {
+				free(copy);
+				return "no messages";
+			}
+			run_chat_send(c);
+		} else if(strcmp(toks[0], "cancel") == 0) {
+			if(c->state != StateGenerating) {
+				free(copy);
+				return "not generating";
+			}
+			c->state = StateIdle;
+			free(c->outerr);
+			c->outerr = xstrdup("cancelled");
+		} else if(strcmp(toks[0], "trim") == 0) {
+			if(nt < 2) { free(copy); return Ebadarg; }
+			if(strcmp(toks[1], "keep") == 0) {
+				if(nt < 3) { free(copy); return Ebadarg; }
+				trim_keep(c, atoi(toks[2]));
+			} else {
+				trim_oldest(c, atoi(toks[1]));
+			}
+		} else if(strcmp(toks[0], "reset") == 0) {
+			c->state = StateIdle;
+			c->mode = ModeData;
+			free(c->system_prompt); c->system_prompt = xstrdup("");
+			free(c->tools_md);      c->tools_md = xstrdup("");
+			free(c->tool_choice);   c->tool_choice = xstrdup("");
+			free(c->data_prompt);   c->data_prompt = xstrdup("");
+			free(c->output);        c->output = xstrdup("");
+			free(c->outerr);        c->outerr = NULL;
+			clear_all_messages(c);
+		} else {
+			free(copy);
+			return "unknown ctl command";
+		}
+		line = strtok_r(NULL, "\r\n", &saveptr);
+	}
+
+	free(copy);
+	if(!did_cmd)
+		return Ebadarg;
+	return nil;
+}
+
+static char *
 fsopen(Qid *qid, int mode)
 {
-	Styxfile *f;
-	LlmConn *c;
-	char buf[32];
-	int id;
-
-	if(qid->path == Qclone){
-		c = newconn();
-		id = c->id;
-		snprint(buf, sizeof(buf), "%d", id);
-		
-		int baseid = id * 100;
-		styxadddir(server, Qroot, baseid, buf, 0777|DMDIR, "inferno");
-		styxaddfile(server, baseid, baseid+1, "ctl", 0666, "inferno");
-		styxaddfile(server, baseid, baseid+2, "data", 0666, "inferno");
-		styxaddfile(server, baseid, baseid+3, "status", 0444, "inferno");
-		styxadddir(server, baseid, baseid+10, "chat", 0777|DMDIR, "inferno");
-		styxaddfile(server, baseid+10, baseid+11, "system", 0666, "inferno");
-		styxaddfile(server, baseid+10, baseid+12, "user", 0666, "inferno");
-		styxaddfile(server, baseid+10, baseid+13, "assistant", 0444, "inferno");
-		
-		f = styxfindfile(server, baseid+1);
-		if(f != nil)
-			*qid = f->d.qid;
-		
-		c->opens++;
-		return nil;
-	}
-
-	f = styxfindfile(server, qid->path);
-	if(f == nil) return "file not found";
-	
-	id = getconnid(qid->path);
-	if(id > 0) {
-		c = getconn(id);
-		if(c) c->opens++;
-	}
-
-	if(mode&OTRUNC){
-		styxfree(f->u);
-		f->u = nil;
-		f->d.length = 0;
-	}
-	return nil;
-}
-
-char*
-fsclose(Qid qid, int mode)
-{
-	Styxfile *f;
-	LlmConn *c;
-	int id;
-
-	f = styxfindfile(server, qid.path);
-	id = getconnid(qid.path);
-	if(id > 0 && f) {
-		c = getconn(id);
-		if(c) {
-			c->opens--;
-			if(strcmp(f->d.name, "data") == 0 && (mode & OWRITE)) {
-				if(c->state == StatePrompting) {
-					c->state = StateGenerating;
-					c->pos = 0;
-					c->generated_tokens = 0;
-					c->num_prompt_tokens = -llama_tokenize(llama_model_get_vocab(global_model), c->prompt_buf, strlen(c->prompt_buf), NULL, 0, true, true);
-					free(c->prompt_tokens);
-					c->prompt_tokens = malloc(c->num_prompt_tokens * sizeof(llama_token));
-					llama_tokenize(llama_model_get_vocab(global_model), c->prompt_buf, strlen(c->prompt_buf), c->prompt_tokens, c->num_prompt_tokens, true, true);
-					
-					llama_memory_clear(llama_get_memory(c->ctx), true);
-					llama_batch batch = llama_batch_get_one(c->prompt_tokens, c->num_prompt_tokens);
-					llama_decode(c->ctx, batch);
-					c->pos += c->num_prompt_tokens;
-				}
-			} else if(strcmp(f->d.name, "user") == 0 && (mode & OWRITE)) {
-				// We do a naive approach for now: concatenate system + user and tokenize
-				if(c->state == StateIdle || c->state == StatePrompting) {
-					c->state = StateGenerating;
-					c->pos = 0;
-					c->generated_tokens = 0;
-					c->output_len = 0;
-					c->read_pos = 0;
-					llama_memory_clear(llama_get_memory(c->ctx), true);
-					
-					int slen = c->system_prompt ? strlen(c->system_prompt) : 0;
-					int ulen = c->user_prompt ? strlen(c->user_prompt) : 0;
-					char *chat_buf = NULL;
-					int chat_buf_len = 0;
-					
-					if(global_template) {
-						struct llama_chat_message msgs[2];
-						int n_msg = 0;
-						if (c->system_prompt && slen > 0) {
-							msgs[n_msg].role = "system";
-							msgs[n_msg].content = c->system_prompt;
-							n_msg++;
-						}
-						if (c->user_prompt && ulen > 0) {
-							msgs[n_msg].role = "user";
-							msgs[n_msg].content = c->user_prompt;
-							n_msg++;
-						}
-						
-						int bsize = llama_chat_apply_template(global_template, msgs, n_msg, true, NULL, 0);
-						printf("Template application dry-run req size: %d\n", bsize);
-						if (bsize > 0) {
-							chat_buf = malloc(bsize + 1);
-							chat_buf_len = llama_chat_apply_template(global_template, msgs, n_msg, true, chat_buf, bsize + 1);
-							if(chat_buf_len >= 0) chat_buf[chat_buf_len] = '\0';
-							printf("Template applied dynamically!\n");
-						}
-					}
-					
-					if(!chat_buf) {
-						int bsize = slen + ulen + 256;
-						chat_buf = malloc(bsize);
-						chat_buf_len = snprintf(chat_buf, bsize, "<|system|>\n%s<|user|>\n%s<|assistant|>\n", 
-							c->system_prompt ? c->system_prompt : "", 
-							c->user_prompt ? c->user_prompt : "");
-						printf("Fell back to naive template!\n");
-					}
-					
-					printf("Final chat buf: \n%s\n", chat_buf);
-						
-					c->num_prompt_tokens = -llama_tokenize(llama_model_get_vocab(global_model), chat_buf, chat_buf_len, NULL, 0, true, true);
-					printf("Calculated prompt tokens: %d\n", c->num_prompt_tokens);
-					free(c->prompt_tokens);
-					c->prompt_tokens = malloc(c->num_prompt_tokens * sizeof(llama_token));
-					llama_tokenize(llama_model_get_vocab(global_model), chat_buf, chat_buf_len, c->prompt_tokens, c->num_prompt_tokens, true, true);
-					
-					llama_batch batch = llama_batch_get_one(c->prompt_tokens, c->num_prompt_tokens);
-					llama_decode(c->ctx, batch);
-					c->pos += c->num_prompt_tokens;
-					printf("Prompt decode complete.\n");
-					free(chat_buf);
-				}
-			}
-		}
-	}
-
-	if(mode&ORCLOSE)
-		return fsremove(qid);
-	return nil;
-}
-
-char *
-fscreate(Qid *qid, char *name, int perm, int mode)
-{
-	int isdir;
-	Styxfile *f;
-
-	USED(mode);
-	isdir = perm&DMDIR;
-	if(isdir)
-		f = styxadddir(server, qid->path, -1, name, perm, "inferno");
-	else
-		f = styxaddfile(server, qid->path, -1, name, perm, "inferno");
-	if(f == nil)
-		return Eexist;
-	f->u = nil;
-	f->d.length = 0;
-	*qid = f->d.qid;
-	return nil;
-}
-
-char *
-fsremove(Qid qid)
-{
-	Styxfile *f;
-
-	f = styxfindfile(server, qid.path);
-	if((f->d.qid.type&QTDIR) && f->child != nil) {
-		int id = getconnid(qid.path);
-		LlmConn *c = getconn(id);
-		if(c) {
-			freeconn(c);
-		} else if(id > 0) {
-			return "directory not empty";
-		}
-	}
-	styxfree(f->u);
-	styxrmfile(server, qid.path);	
-	return nil;
-}
-
-void pump_generation(LlmConn *c) {
-	if(c->state == StateGenerating) {
-		if (c->max_tokens > 0 && c->generated_tokens >= c->max_tokens) {
-			c->state = StateEOF;
-			return;
-		}
-		llama_token next_token = llama_sampler_sample(c->smpl, c->ctx, -1);
-		llama_sampler_accept(c->smpl, next_token);
-
-		if(llama_vocab_is_eog(llama_model_get_vocab(global_model), next_token)) {
-			c->state = StateEOF;
-			return;
-		}
-		
-		char piece[128];
-		int plen = llama_token_to_piece(llama_model_get_vocab(global_model), next_token, piece, sizeof(piece), 0, true);
-		if(plen > 0) {
-			c->output_buf = realloc(c->output_buf, c->output_len + plen + 1);
-			memmove(c->output_buf + c->output_len, piece, plen);
-			c->output_len += plen;
-			c->output_buf[c->output_len] = '\0';
-		}
-		
-		c->generated_tokens++;
-		llama_batch batch = llama_batch_init(1, 0, 1);
-		batch.token[0] = next_token;
-		batch.pos[0] = c->pos++;
-		batch.n_seq_id[0] = 1;
-		batch.seq_id[0][0] = 0;
-		batch.logits[0] = 1;
-		batch.n_tokens = 1;
-		llama_decode(c->ctx, batch);
-		llama_batch_free(batch);
-	}
-}
-
-char *
-fsread(Qid qid, char *buf, ulong *n, vlong off)
-{
-	int m;
-	Styxfile *f;
-	LlmConn *c;
-	int id;
-
-	f = styxfindfile(server, qid.path);
-	if(f == nil) return "file not found";
-
-	id = getconnid(qid.path);
-	if(id > 0) {
-		c = getconn(id);
-		if(!c) return "connection closed";
-		
-		if(strcmp(f->d.name, "ctl") == 0) {
-			char tmpbuf[32];
-			snprint(tmpbuf, sizeof(tmpbuf), "%d", id);
-			m = strlen(tmpbuf);
-			if(off >= m) *n = 0;
-			else {
-				if(off + *n > m) *n = m - off;
-				memmove(buf, tmpbuf + off, *n);
-			}
-			return nil;
-		} else if(strcmp(f->d.name, "status") == 0) {
-			char tmpbuf[128];
-			char *state = "Idle";
-			if(c->state == StatePrompting) state = "Prompting";
-			else if(c->state == StateGenerating) state = "Generating";
-			else if(c->state == StateEOF) state = "EOF";
-			snprint(tmpbuf, sizeof(tmpbuf), "cmd/%d %d %s /n/llm/%d llm (tokens: %d)", c->id, c->opens, state, c->id, c->generated_tokens);
-			m = strlen(tmpbuf);
-			if(off >= m) *n = 0;
-			else {
-				if(off + *n > m) *n = m - off;
-				memmove(buf, tmpbuf + off, *n);
-			}
-			return nil;
-		} else if(strcmp(f->d.name, "data") == 0 || strcmp(f->d.name, "assistant") == 0) {
-			if(c->state == StateIdle) return "no prompt";
-			
-			if (c->block_mode) {
-				while(c->state == StateGenerating) {
-					pump_generation(c);
-				}
-			} else {
-				while(c->read_pos >= c->output_len && c->state == StateGenerating) {
-					pump_generation(c);
-				}
-			}
-			
-			int bytes_read = 0;
-			char *p = buf;
-			while(bytes_read < *n) {
-				if(c->read_pos < c->output_len) {
-					int amt = c->output_len - c->read_pos;
-					if(amt > (*n - bytes_read)) amt = *n - bytes_read;
-					memmove(p, c->output_buf + c->read_pos, amt);
-					p += amt;
-					bytes_read += amt;
-					c->read_pos += amt;
-				} else {
+	if(qid->path == Qclone) {
+		LlmConn *c = newconn();
+		Styxfile *f = styxfindfile(server, c->dir_qid);
+		if(f != nil) {
+			for(Styxfile *ch = f->child; ch != nil; ch = ch->sibling) {
+				if(strcmp(ch->d.name, "ctl") == 0) {
+					*qid = ch->d.qid;
 					break;
 				}
 			}
-			*n = bytes_read;
-			return nil;
-		}
-	} else if (qid.path == Qinfo) {
-		char tmpbuf[256];
-		snprint(tmpbuf, sizeof(tmpbuf), "model: %s\ncontext_length: %d\n", checkpoint_path, llama_model_n_ctx_train(global_model));
-		m = strlen(tmpbuf);
-		if(off >= m) *n = 0;
-		else {
-			if(off + *n > m) *n = m - off;
-			memmove(buf, tmpbuf + off, *n);
 		}
 		return nil;
 	}
 
-	m = f->d.length;
-	if(off >= m)
-		*n = 0;
-	else{
-		if(off + *n > m)
-			*n = m-off;
-		memmove(buf, (char*)f->u+off, *n);
+	int qt = qtype(qid->path);
+	int cid = qconnid(qid->path);
+	if(cid > 0) {
+		LlmConn *c = getconn(cid);
+		if(!c) return Enonexist;
+
+		if(qt == Qmsgclone) {
+			int idx = newturn(c);
+			qid->vers = (ulong)idx;
+			return nil;
+		}
+
+		if(mode & OTRUNC) {
+			int ti = qturnix(qid->path);
+			Msg *m = (ti >= 0 && ti < c->n_messages) ? c->messages[ti] : NULL;
+			switch(qt) {
+			case Qdata:
+				free(c->data_prompt);
+				c->data_prompt = xstrdup("");
+				c->state = StatePrompting;
+				c->mode = ModeData;
+				break;
+			case Qsystem:
+				free(c->system_prompt);
+				c->system_prompt = xstrdup("");
+				break;
+			case Qtools:
+				free(c->tools_md);
+				c->tools_md = xstrdup("");
+				break;
+			case Qtoolchoice:
+				free(c->tool_choice);
+				c->tool_choice = xstrdup("");
+				break;
+			case Qmrole:
+				if(m) { free(m->role); m->role = xstrdup(""); }
+				break;
+			case Qmcontent:
+				if(m) { free(m->content); m->content = xstrdup(""); }
+				break;
+			case Qmname:
+				if(m) { free(m->mname); m->mname = xstrdup(""); }
+				break;
+			case Qmtoolcallid:
+				if(m) { free(m->tool_call_id); m->tool_call_id = xstrdup(""); }
+				break;
+			}
+		}
 	}
 	return nil;
 }
 
-char*
+static char *
+fsclose(Qid qid, int mode)
+{
+	int qt = qtype(qid.path);
+	int cid = qconnid(qid.path);
+	if(cid > 0 && qt == Qdata && (mode & 3) != OREAD) {
+		LlmConn *c = getconn(cid);
+		if(c && c->state == StatePrompting && c->mode == ModeData) {
+			run_data_generate(c);
+		}
+	}
+	return nil;
+}
+
+static char *
+fsremove(Qid qid)
+{
+	int qt = qtype(qid.path);
+	int cid = qconnid(qid.path);
+	if(cid <= 0)
+		return Eperm;
+
+	LlmConn *c = getconn(cid);
+	if(!c)
+		return Enonexist;
+
+	if(qt == Qmsg) {
+		int ti = qturnix(qid.path);
+		if(ti < 0 || ti >= c->n_messages || c->messages[ti] == NULL)
+			return Enonexist;
+		freemsg(c->messages[ti]);
+		c->messages[ti] = NULL;
+		styxrmfile(server, qid.path);
+		return nil;
+	}
+	if(qt == Qdir) {
+		u64int dq = c->dir_qid;
+		freeconn(c);
+		styxrmfile(server, dq);
+		return nil;
+	}
+	return Eperm;
+}
+
+static char *
+fsread(Qid qid, char *buf, ulong *n, vlong off)
+{
+	if(qid.path == Qinfo) {
+		read_str_slice(llm_engine_info(engine), buf, n, off);
+		return nil;
+	}
+
+	int qt = qtype(qid.path);
+	int cid = qconnid(qid.path);
+	if(cid <= 0)
+		return Enonexist;
+
+	LlmConn *c = getconn(cid);
+	if(!c)
+		return Enonexist;
+
+	char numbuf[32];
+	int ti = qturnix(qid.path);
+	Msg *m = (ti >= 0 && ti < c->n_messages) ? c->messages[ti] : NULL;
+
+	switch(qt) {
+	case Qctl:
+		snprint(numbuf, sizeof(numbuf), "%d", c->id);
+		read_str_slice(numbuf, buf, n, off);
+		return nil;
+	case Qmsgclone:
+		snprint(numbuf, sizeof(numbuf), "%d", (int)qid.vers);
+		read_str_slice(numbuf, buf, n, off);
+		return nil;
+	case Qstatus:
+		read_str_slice(statenames[c->state], buf, n, off);
+		return nil;
+	case Qsystem:
+		read_str_slice(c->system_prompt, buf, n, off);
+		return nil;
+	case Qtools:
+		read_str_slice(c->tools_md, buf, n, off);
+		return nil;
+	case Qtoolchoice:
+		read_str_slice(c->tool_choice, buf, n, off);
+		return nil;
+	case Qdata:
+		if(c->state == StateDone && c->mode == ModeData) {
+			if(c->outerr != NULL)
+				return c->outerr;
+			read_str_slice(c->output, buf, n, off);
+		} else {
+			*n = 0;
+		}
+		return nil;
+	case Qmrole:
+		if(!m) return Enonexist;
+		read_str_slice(m->role, buf, n, off);
+		return nil;
+	case Qmcontent:
+		if(!m) return Enonexist;
+		if(strcmp(m->finish_reason, "error") == 0 && c->outerr != NULL)
+			return c->outerr;
+		read_str_slice(m->content, buf, n, off);
+		return nil;
+	case Qmname:
+		if(!m) return Enonexist;
+		read_str_slice(m->mname, buf, n, off);
+		return nil;
+	case Qmtoolcallid:
+		if(!m) return Enonexist;
+		read_str_slice(m->tool_call_id, buf, n, off);
+		return nil;
+	case Qmtoolcalls:
+		if(!m) return Enonexist;
+		read_str_slice(m->tool_calls, buf, n, off);
+		return nil;
+	case Qmfinish:
+		if(!m) return Enonexist;
+		read_str_slice(m->finish_reason, buf, n, off);
+		return nil;
+	default:
+		return Eperm;
+	}
+}
+
+static char *
 fswrite(Qid qid, char *buf, ulong *n, vlong off)
 {
-	Styxfile *f;
-	vlong m, p;
-	char *u;
-	int id;
-	LlmConn *c;
+	int qt = qtype(qid.path);
+	int cid = qconnid(qid.path);
+	if(cid <= 0)
+		return Eperm;
 
-	f = styxfindfile(server, qid.path);
-	if(f == nil) return "file not found";
+	LlmConn *c = getconn(cid);
+	if(!c)
+		return Enonexist;
 
-	id = getconnid(qid.path);
-	if(id > 0) {
-		c = getconn(id);
-		if(!c) return "connection closed";
-		
-		if(strcmp(f->d.name, "ctl") == 0) {
-			char *cmd = malloc(*n + 1);
-			memmove(cmd, buf, *n);
-			cmd[*n] = '\0';
-			
-			if(strncmp(cmd, "temp ", 5) == 0) {
-				c->temp = atof(cmd + 5);
-				rebuild_sampler(c);
-			} else if(strncmp(cmd, "top ", 4) == 0) {
-				c->top_p = atof(cmd + 4);
-				rebuild_sampler(c);
-			} else if(strncmp(cmd, "max_tokens ", 11) == 0) {
-				c->max_tokens = atoi(cmd + 11);
-			} else if(strncmp(cmd, "seed ", 5) == 0) {
-				c->seed = atoi(cmd + 5);
-				rebuild_sampler(c);
-			} else if(strncmp(cmd, "mode ", 5) == 0) {
-				if(strstr(cmd, "block")) c->block_mode = 1;
-				else if(strstr(cmd, "stream")) c->block_mode = 0;
-			} else if(strncmp(cmd, "reset", 5) == 0) {
-				if(c->ctx) {
-					llama_memory_clear(llama_get_memory(c->ctx), true);
-					c->output_len = 0;
-					c->read_pos = 0;
-					c->state = StateIdle;
-				}
-			} else {
-				free(cmd);
-				return "unknown ctl command";
-			}
-			free(cmd);
-			return nil;
-		} else if(strcmp(f->d.name, "data") == 0) {
-			if(c->state != StatePrompting) {
-				c->state = StatePrompting;
-				c->prompt_len = 0;
-			}
-			if(c->prompt_len + *n + 1 > c->prompt_size) {
-				c->prompt_size = c->prompt_len + *n + 1024;
-				c->prompt_buf = realloc(c->prompt_buf, c->prompt_size);
-			}
-			memmove(c->prompt_buf + c->prompt_len, buf, *n);
-			c->prompt_len += *n;
-			c->prompt_buf[c->prompt_len] = '\0';
-			return nil;
-		} else if(strcmp(f->d.name, "system") == 0) {
-			int clen = c->system_prompt ? strlen(c->system_prompt) : 0;
-			c->system_prompt = realloc(c->system_prompt, clen + *n + 1);
-			memmove(c->system_prompt + clen, buf, *n);
-			c->system_prompt[clen + *n] = '\0';
-			return nil;
-		} else if(strcmp(f->d.name, "user") == 0) {
-			if(c->state != StatePrompting) {
-				c->state = StatePrompting;
-				if(c->user_prompt) {
-					free(c->user_prompt);
-					c->user_prompt = NULL;
-				}
-			}
-			int clen = c->user_prompt ? strlen(c->user_prompt) : 0;
-			c->user_prompt = realloc(c->user_prompt, clen + *n + 1);
-			memmove(c->user_prompt + clen, buf, *n);
-			c->user_prompt[clen + *n] = '\0';
-			return nil;
+	int ti = qturnix(qid.path);
+	Msg *m = (ti >= 0 && ti < c->n_messages) ? c->messages[ti] : NULL;
+
+	switch(qt) {
+	case Qctl: {
+		char *cmd = malloc(*n + 1);
+		if(!cmd) return Enomem;
+		memcpy(cmd, buf, *n);
+		cmd[*n] = '\0';
+		char *err = parsectl(c, cmd);
+		free(cmd);
+		return err;
+	}
+	case Qdata:
+		str_set_write(&c->data_prompt, off, buf, *n, 0);
+		c->state = StatePrompting;
+		c->mode = ModeData;
+		return nil;
+	case Qsystem:
+		str_set_write(&c->system_prompt, off, buf, *n, 0);
+		return nil;
+	case Qtools:
+		str_set_write(&c->tools_md, off, buf, *n, 0);
+		return nil;
+	case Qtoolchoice:
+		str_set_write(&c->tool_choice, off, buf, *n, 1);
+		return nil;
+	case Qmrole:
+		if(!m) return Enonexist;
+		str_set_write(&m->role, off, buf, *n, 1);
+		return nil;
+	case Qmcontent:
+		if(!m) return Enonexist;
+		str_set_write(&m->content, off, buf, *n, 0);
+		return nil;
+	case Qmname:
+		if(!m) return Enonexist;
+		str_set_write(&m->mname, off, buf, *n, 1);
+		return nil;
+	case Qmtoolcallid:
+		if(!m) return Enonexist;
+		if(!m->role || m->role[0] == '\0') {
+			free(m->role);
+			m->role = xstrdup("tool");
 		}
+		str_set_write(&m->tool_call_id, off, buf, *n, 1);
+		return nil;
+	default:
+		return Eperm;
 	}
-
-	m = f->d.length;
-	p = off + *n;
-	if(p > m){
-		u = styxmalloc(p);
-		if(u == nil)
-			return "out of memory";
-		memset(u, 0, p);
-		memmove(u, f->u, m);
-		styxfree(f->u);
-		f->u = u;
-		f->d.length = p;
-	}
-	memmove((char*)f->u+off, buf, *n);
-	return nil;
 }
 
-char*
-fswstat(Qid qid, Dir *d)
-{
-	Styxfile *f, *tf;
-	Client *c;
-	int owner;
-
-	c = styxclient(server);
-	f = styxfindfile(server, qid.path);
-	owner = strcmp(c->uname, f->d.uid) == 0;
-	if(d->name != nil && strcmp(d->name, f->d.name) != 0){
-		if(!styxperm(f->parent, c->uname, OWRITE))
-			return Eperm;
-		if((tf = styxaddfile(server, f->parent->d.qid.path, -1, d->name, 0, "")) == nil){
-			return Eexist;
-		}
-		else{
-			styxrmfile(server, tf->d.qid.path);
-		}
-		styxfree(f->d.name);
-		f->d.name = strdup(d->name);	
-	}
-	if(d->uid != nil && strcmp(d->uid, f->d.uid) != 0){
-		if(!owner) return Eperm;
-		styxfree(f->d.uid);
-		f->d.uid = strdup(d->uid);
-	}
-	if(d->gid != nil && strcmp(d->gid, f->d.gid) != 0){
-		if(!owner) return Eperm;
-		styxfree(f->d.gid);
-		f->d.gid = strdup(d->gid);
-	}
-	if(d->mode != ~0 && d->mode != f->d.mode){
-		if(!owner) return Eperm;
-		if((d->mode&DMDIR) != (f->d.mode&DMDIR)) return Eperm;
-		f->d.mode = d->mode;
-	}
-	if(d->mtime != ~0 && d->mtime != f->d.mtime){
-		if(!owner) return Eperm;
-		f->d.mtime = d->mtime;
-	}
-	return nil;
-}
-
-Styxops ops = {
-	nil, nil, nil, nil, fsopen, fscreate, fsread, fswrite, fsclose, fsremove, nil, fswstat,
+static Styxops ops = {
+	nil, nil, nil, nil,
+	fsopen, nil, fsread, fswrite, fsclose, fsremove, nil, nil,
 };
 
 void
@@ -611,50 +845,62 @@ main(int argc, char **argv)
 {
 	Styxserver s;
 	char *port = "6701";
+	char *model_path = NULL;
 
 	for(int i = 1; i < argc; i++) {
-		if(strcmp(argv[i], "--template") == 0 && i + 1 < argc) {
+		if(strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+			port = argv[++i];
+		} else if(strcmp(argv[i], "--template") == 0 && i + 1 < argc) {
 			global_template = argv[++i];
 		} else if(strcmp(argv[i], "--ctx-size") == 0 && i + 1 < argc) {
 			global_ctx_size = atoi(argv[++i]);
-		} else if(!checkpoint_path) {
-			checkpoint_path = argv[i];
+		} else if(strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+			global_threads = atoi(argv[++i]);
+		} else if(strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
+			global_model_name = argv[++i];
+		} else if(strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
+			global_temp = (float)atof(argv[++i]);
+		} else if(strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+			global_top_p = (float)atof(argv[++i]);
+		} else if(strcmp(argv[i], "--no-thinking") == 0) {
+			global_thinking = 0;
+		} else if(strcmp(argv[i], "-D") == 0) {
+			styxdebug();
+		} else if(argv[i][0] != '-' && !model_path) {
+			model_path = argv[i];
 		}
 	}
 
-	if(!checkpoint_path) {
-		fprintf(stderr, "Usage: llmfs [--template <name>] [--ctx-size <size>] <gguf model>\n");
+	if(!model_path) {
+		fprintf(stderr, "Usage: llmfs [--port <port>] [--ctx-size <n>] [--threads <n>] [--template <name>] [--model-name <name>] [--no-thinking] [-D] <model.gguf>\n");
 		exits("usage");
 	}
-	
-	printf("Initializing llama backend...\n");
-	llama_backend_init();
-	
-	printf("Loading model %s...\n", checkpoint_path);
-	struct llama_model_params mparams = llama_model_default_params();
-	global_model = llama_model_load_from_file(checkpoint_path, mparams);
-	if (!global_model) {
-		fprintf(stderr, "Failed to load model\n");
+
+	fprintf(stderr, "llmfs: loading %s (ctx=%d threads=%d thinking=%d)...\n",
+		model_path, global_ctx_size, global_threads, global_thinking);
+
+	engine = llm_engine_init(model_path, global_model_name, global_template,
+		global_ctx_size, global_threads, global_thinking);
+	if(!engine) {
+		fprintf(stderr, "llmfs: failed to initialize llama engine\n");
 		exits("model failed");
 	}
 
-	printf("Initializing styx... server=%p ops=%p port=%s\n", &s, &ops, port);
+	fprintf(stderr, "llmfs: loaded model '%s' (ctx=%d)\n",
+		llm_engine_model_name(engine), llm_engine_ctx_size(engine));
+	fprintf(stderr, "llmfs: listening on styx port %s\n", port);
+
 	server = &s;
 	styxinit(&s, &ops, port, 0777, 1);
-	
-	printf("Adding root clone...\n");
 	styxaddfile(&s, Qroot, Qclone, "clone", 0666, "inferno");
-	printf("Adding root info...\n");
 	styxaddfile(&s, Qroot, Qinfo, "info", 0444, "inferno");
-	printf("Setup complete.\n");
 
-	for(;;){
+	for(;;) {
 		styxwait(&s);
 		styxprocess(&s);
 	}
-	
-	llama_model_free(global_model);
-	llama_backend_free();
+
+	llm_engine_free(engine);
 	exits(nil);
 }
 
@@ -663,7 +909,7 @@ main(int argc, char **argv)
 #undef calloc
 #undef realloc
 
-void* kmalloc(size_t size) { return malloc(size); }
-void kfree(void *ptr) { free(ptr); }
-void* kcalloc(size_t nmemb, size_t size) { return calloc(nmemb, size); }
-void* krealloc(void *ptr, size_t size) { return realloc(ptr, size); }
+void *kmalloc(size_t size) { return malloc(size); }
+void  kfree(void *ptr) { free(ptr); }
+void *kcalloc(size_t nmemb, size_t size) { return calloc(nmemb, size); }
+void *krealloc(void *ptr, size_t size) { return realloc(ptr, size); }
