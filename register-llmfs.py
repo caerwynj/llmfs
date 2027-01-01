@@ -78,8 +78,9 @@ def register_and_hold(reg_host: str, reg_port: int, uname: str, entry: str):
         print(f"register-llmfs: registered '{entry}' at {reg_host}:{reg_port}", flush=True)
 
         # Hold open; periodically stat root fid 0 to detect registry restart/disconnect
-        sock.settimeout(2.0)
+        sock.settimeout(10.0)
         tag = 10
+        misses = 0
         while running:
             for _ in range(15):
                 if not running:
@@ -87,7 +88,13 @@ def register_and_hold(reg_host: str, reg_port: int, uname: str, entry: str):
                 time.sleep(1.0)
             if not running:
                 break
-            send9p(sock, 124, tag, struct.pack("<I", 0))  # Tstat root
+            try:
+                send9p(sock, 124, tag, struct.pack("<I", 0))  # Tstat root
+                misses = 0
+            except socket.timeout:
+                misses += 1
+                if misses >= 2:
+                    raise
             tag = 10 if tag > 60000 else tag + 1
     finally:
         try:
